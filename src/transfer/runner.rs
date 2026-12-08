@@ -1,0 +1,177 @@
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::Sender,
+    },
+    thread,
+};
+
+use super::{copy::copy_with_progress, status::TransferStatus};
+
+#[derive(Clone, Debug)]
+pub struct Tujuan {
+    pub ip: Ipv4Addr,
+    pub folder: PathBuf,
+}
+
+pub fn kirim_ke_semua(
+    file: &Path,
+    tujuan: Vec<Tujuan>,
+    maks_paralel: usize,
+    tx: Sender<(Ipv4Addr, TransferStatus)>,
+    notify: impl Fn() + Send + Sync + 'static + std::clone::Clone,
+){
+    let file = Arc::new(file.to_path_buf());
+    let tujuan = Arc::new(tujuan);
+    let notify = Arc::new(notify);
+    let next = Arc::new(AtomicUsize::new(0));
+
+        for t in tujuan.iter() {
+        let _ = tx.send((t.ip, TransferStatus::Menunggu));
+    }
+    notify();
+
+    let pekerja = maks_paralel.clamp(1, tujuan.len().max(1));
+    for _ in 0..pekerja {
+        let (file, tujuan, notify, next, tx) =
+            (file.clone(), tujuan.clone(), notify.clone(), next.clone(), tx.clone());
+        thread::spawn(move || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(t) = tujuan.get(i) else { break };
+                kirim_satu(&file, t, &tx, &*notify);
+            }
+        });
+    }
+}
+
+fn kirim_satu(file: &Path, t: &Tujuan, tx: &Sender<(Ipv4Addr, TransferStatus)>, notify: &dyn Fn()) {
+    // Fungsi kecil untuk melapor: kirim status ke channel, lalu minta UI digambar ulang.
+    let lapor = |status: TransferStatus| {
+        let _ = tx.send((t.ip, status));
+        notify();
+    };
+
+    let Some(nama) = file.file_name() else {
+        lapor(TransferStatus::Gagal("Nama file tidak valid".to_string()));
+        return;
+    };
+
+    let path_tujuan = t.folder.join(nama);
+
+    let hasil = copy_with_progress(file, &path_tujuan, |selesai, total|{
+        lapor(TransferStatus::Menyalin { selesai, total});
+    });
+
+    match hasil{
+        Ok(()) => lapor(TransferStatus::Selesai),
+        Err(e) => lapor(TransferStatus::Gagal(e.to_string())),
+    }
+    
+
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use super::*;
+    use std::{collections::HashMap, fs, sync::mpsc};
+
+    fn folder_uji(nama: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("filebridge_runner_{nama}"));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn ip(n: u8) -> Ipv4Addr {
+        Ipv4Addr::new(10, 0, 0, n)
+    }
+
+    /// Menjalankan pengiriman dan mengumpulkan semua status per perangkat.
+    fn jalankan(file: &Path, tujuan: Vec<Tujuan>, paralel: usize) -> HashMap<Ipv4Addr, Vec<TransferStatus>> {
+        let (tx, rx) = mpsc::channel();
+        kirim_ke_semua(file, tujuan, paralel, tx, || {});
+        let mut hasil: HashMap<Ipv4Addr, Vec<TransferStatus>> = HashMap::new();
+        for (ip, status) in rx {
+            hasil.entry(ip).or_default().push(status);
+        }
+        hasil
+    }
+
+    #[test]
+    fn semua_tujuan_menerima_file_dan_selesai() {
+        let dir = folder_uji("semua");
+        let file = dir.join("data.bin");
+        let isi: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&file, &isi).unwrap();
+
+        let tujuan: Vec<Tujuan> = (1..=3u8)
+            .map(|n| {
+                let folder = dir.join(format!("pc{n}"));
+                fs::create_dir_all(&folder).unwrap();
+                Tujuan { ip: ip(n), folder }
+            })
+            .collect();
+
+        let hasil = jalankan(&file, tujuan.clone(), 2);
+
+        for t in &tujuan {
+            let riwayat = &hasil[&t.ip];
+            assert_eq!(riwayat.first(), Some(&TransferStatus::Menunggu));
+            assert_eq!(riwayat.last(), Some(&TransferStatus::Selesai));
+            assert_eq!(fs::read(t.folder.join("data.bin")).unwrap(), isi);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn satu_tujuan_rusak_tidak_menghentikan_yang_lain() {
+        let dir = folder_uji("rusak");
+        let file = dir.join("data.bin");
+        fs::write(&file, vec![1u8; 100_000]).unwrap();
+
+        let bagus = dir.join("bagus");
+        fs::create_dir_all(&bagus).unwrap();
+        let tujuan = vec![
+            Tujuan { ip: ip(1), folder: dir.join("tidak_ada") },
+            Tujuan { ip: ip(2), folder: bagus },
+        ];
+
+        let hasil = jalankan(&file, tujuan, 1);
+
+        assert!(matches!(hasil[&ip(1)].last(), Some(TransferStatus::Gagal(_))));
+        assert_eq!(hasil[&ip(2)].last(), Some(&TransferStatus::Selesai));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progres_dilaporkan_dengan_total_yang_benar() {
+        let dir = folder_uji("progres");
+        let file = dir.join("data.bin");
+        fs::write(&file, vec![7u8; 2_500_000]).unwrap();
+        let folder = dir.join("pc");
+        fs::create_dir_all(&folder).unwrap();
+
+        let hasil = jalankan(&file, vec![Tujuan { ip: ip(1), folder }], 1);
+
+        let menyalin = hasil[&ip(1)]
+            .iter()
+            .filter(|s| matches!(s, TransferStatus::Menyalin { total: 2_500_000, .. }))
+            .count();
+        assert!(menyalin >= 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tanpa_tujuan_langsung_selesai() {
+        let dir = folder_uji("kosong");
+        let file = dir.join("data.bin");
+        fs::write(&file, b"x").unwrap();
+        assert!(jalankan(&file, vec![], 4).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
