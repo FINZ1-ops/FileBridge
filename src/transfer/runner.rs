@@ -9,14 +9,17 @@ use std::{
     thread,
 };
 
-use super::{copy::copy_with_progress, status::TransferStatus};
+use super::{
+    copy::{copy_with_progress, nama_bebas, nama_sementara},
+    status::TransferStatus,
+};
 
 #[derive(Clone, Debug)]
 pub struct Tujuan {
     pub ip: Ipv4Addr,
     pub folder: PathBuf,
 }
-
+// 
 pub fn kirim_ke_semua(
     file: &Path,
     tujuan: Vec<Tujuan>,
@@ -60,11 +63,17 @@ fn kirim_satu(file: &Path, t: &Tujuan, tx: &Sender<(Ipv4Addr, TransferStatus)>, 
         return;
     };
 
-    let path_tujuan = t.folder.join(nama);
+    let file_akhir = nama_bebas(&t.folder.join(nama));      
+    let file_part = nama_sementara(&file_akhir); 
 
-    let hasil = copy_with_progress(file, &path_tujuan, |selesai, total|{
-        lapor(TransferStatus::Menyalin { selesai, total});
-    });
+    let hasil = copy_with_progress(file, &file_part, |selesai, total| {
+        lapor(TransferStatus::Menyalin { selesai, total });
+    })
+    .and_then(|()| std::fs::rename(&file_part, &file_akhir));
+
+    if hasil.is_err() {
+        let _ = std::fs::remove_file(&file_part);              
+    }
 
     match hasil{
         Ok(()) => lapor(TransferStatus::Selesai),
@@ -173,5 +182,36 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         assert!(jalankan(&file, vec![], 4).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kirim_dua_kali_tidak_menimpa() {
+        let asal = folder_uji("tanpa_timpa_asal");
+        let dst = folder_uji("tanpa_timpa_dst");
+        let file = asal.join("laporan.txt");
+        fs::write(&file, b"isi").unwrap();
+
+        let tujuan = || vec![Tujuan { ip: ip(1), folder: dst.clone() }];
+        jalankan(&file, tujuan(), 1);
+        jalankan(&file, tujuan(), 1);
+
+        assert!(dst.join("laporan.txt").exists());
+        assert!(dst.join("laporan (1).txt").exists());
+    }
+
+    #[test]
+    fn tidak_ada_sisa_part_setelah_selesai() {
+        let asal = folder_uji("sisa_part_asal");
+        let dst = folder_uji("sisa_part_dst");
+        let file = asal.join("data.bin");
+        fs::write(&file, vec![7u8; 3000]).unwrap();
+
+        jalankan(&file, vec![Tujuan { ip: ip(1), folder: dst.clone() }], 1);
+
+        let nama: Vec<String> = fs::read_dir(&dst)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(nama, vec!["data.bin".to_string()]);
     }
 }

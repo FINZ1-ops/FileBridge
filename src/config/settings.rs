@@ -22,6 +22,7 @@ pub struct Settings {
     pub max_concurrency: usize,
     /// Pengenal adapter jaringan yang terakhir dipilih (kosong = pilih otomatis Ethernet).
     pub adapter: Option<String>,
+    pub share_name: String,
 }
 
 impl Default for Settings {
@@ -32,6 +33,7 @@ impl Default for Settings {
             scan_threads: 64,
             max_concurrency: 4,
             adapter: None,
+            share_name: "Share".to_string(),
         }
     }
 }

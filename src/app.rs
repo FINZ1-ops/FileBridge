@@ -20,6 +20,11 @@ use crate::{
         discovery::{self, Device, DeviceFilter, DeviceSource, DiscoveryEvent},
         names,
     },
+    transfer::{
+        runner::{self, Tujuan},
+        smb,
+        status::TransferStatus,
+    },
     ui,
 };
 
@@ -50,6 +55,8 @@ pub struct FileBridgeApp {
     pub status: String,
     pub hostname: String,
     pub names_rx: Option<Receiver<(Ipv4Addr, String)>>,
+    pub transfers: Vec<(Ipv4Addr, TransferStatus)>,
+    pub transfer_rx: Option<Receiver<(Ipv4Addr, TransferStatus)>>,
     pub filter: DeviceFilter,
 }
 
@@ -76,6 +83,8 @@ impl FileBridgeApp {
             status,
             hostname,
             names_rx: None,
+            transfers: Vec::new(),
+            transfer_rx: None,
             filter: DeviceFilter::Semua,
         }
     }
@@ -140,6 +149,62 @@ impl FileBridgeApp {
                 self.manual_ip.clear();
             }
             Err(e) => self.manual_error = Some(e),
+        }
+    }
+
+    pub fn start_transfer(&mut self, ctx: &egui::Context) {
+        if self.transfer_rx.is_some() {
+            return;
+        }
+        let Some(file) = self.selected_file.clone() else {
+            self.status = "Pilih file dulu (tab Dashboard).".to_string();
+            return;
+        };
+        let tujuan: Vec<Tujuan> = self
+            .selected_devices()
+            .map(|d| Tujuan { ip: d.ip, folder: smb::unc_path(d.ip, &self.settings.share_name) })
+            .collect();
+        if tujuan.is_empty() {
+            self.status = "Centang minimal satu perangkat tujuan (tab Perangkat).".to_string();
+            return;
+        }
+
+        self.transfers = tujuan.iter().map(|t| (t.ip, TransferStatus::Menunggu)).collect();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        runner::kirim_ke_semua(
+            &file,
+            tujuan,
+            self.settings.max_concurrency,
+            tx,
+            move || ctx.request_repaint(),
+        );
+        self.transfer_rx = Some(rx);
+        self.status = format!("Mengirim ke {} perangkat ...", self.transfers.len());
+    }
+
+    fn poll_transfers(&mut self) {
+        let Some(rx) = &self.transfer_rx else { return };
+        loop {
+            match rx.try_recv() {
+                Ok((ip, status)) => {
+                    if let Some(entry) = self.transfers.iter_mut().find(|(i, _)| *i == ip) {
+                        entry.1 = status;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.transfer_rx = None;
+                    let gagal = self.transfers.iter()
+                        .filter(|(_, s)| matches!(s, TransferStatus::Gagal(_)))
+                        .count();
+                    self.status = format!(
+                        "Transfer selesai. {} berhasil, {} gagal.",
+                        self.transfers.len() - gagal, gagal
+                    );
+                    break;
+                }
+            }
         }
     }
 
@@ -226,6 +291,7 @@ impl eframe::App for FileBridgeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan(ctx);
         self.poll_names();
+        self.poll_transfers();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
