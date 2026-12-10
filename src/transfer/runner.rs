@@ -14,6 +14,8 @@ use super::{
     status::TransferStatus,
 };
 
+use crate::integrity::checksum::sha256_file;
+
 #[derive(Clone, Debug)]
 pub struct Tujuan {
     pub ip: Ipv4Addr,
@@ -45,13 +47,19 @@ pub fn kirim_ke_semua(
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(t) = tujuan.get(i) else { break };
-                kirim_satu(&file, t, &tx, &*notify);
+                kirim_satu(&file, t, None, &tx, &*notify);
             }
         });
     }
 }
 
-fn kirim_satu(file: &Path, t: &Tujuan, tx: &Sender<(Ipv4Addr, TransferStatus)>, notify: &dyn Fn()) {
+fn kirim_satu(
+    file: &Path, 
+    t: &Tujuan, 
+    hash_sumber: Option<&str>,
+    tx: &Sender<(Ipv4Addr, TransferStatus)>, 
+    notify: &dyn Fn()
+) {
     // Fungsi kecil untuk melapor: kirim status ke channel, lalu minta UI digambar ulang.
     let lapor = |status: TransferStatus| {
         let _ = tx.send((t.ip, status));
@@ -75,8 +83,27 @@ fn kirim_satu(file: &Path, t: &Tujuan, tx: &Sender<(Ipv4Addr, TransferStatus)>, 
         let _ = std::fs::remove_file(&file_part);              
     }
 
-    match hasil{
-        Ok(()) => lapor(TransferStatus::Selesai),
+    // Tahap 1: salinan gagal -> berhenti.
+    if let Err(e) = hasil {
+        lapor(TransferStatus::Gagal(e.to_string()));
+        return;
+    }
+
+    // Tahap 2: tidak diminta verifikasi -> selesai.
+    let Some(hash_asli) = hash_sumber else {
+        lapor(TransferStatus::Selesai);          // Selesai
+        return;
+    };
+
+    // Tahap 3: verifikasi.
+    lapor(TransferStatus::Memverifikasi);
+    match sha256_file(&file_akhir) {
+        Ok(hash_salinan) if hash_salinan == hash_asli => lapor(TransferStatus::Selesai),   // cocok
+        Ok(_) => {
+            // beda: hapus salinan rusak supaya tidak dikira file utuh
+            let _ = std::fs::remove_file(&file_akhir);                                          // hapus file
+            lapor(TransferStatus::HashBeda);                                                 // HashBeda
+        }
         Err(e) => lapor(TransferStatus::Gagal(e.to_string())),
     }
     
@@ -213,5 +240,51 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(nama, vec!["data.bin".to_string()]);
+    }
+
+        fn kirim_satu_uji(file: &Path, folder: PathBuf, hash: Option<&str>) -> Vec<TransferStatus> {
+        let (tx, rx) = mpsc::channel();
+        let t = Tujuan { ip: ip(1), folder };
+        kirim_satu(file, &t, hash, &tx, &|| {});
+        drop(tx);
+        rx.iter().map(|(_, s)| s).collect()
+    }
+
+    fn buat_file(dir: &Path, nama: &str, isi: &[u8]) -> PathBuf {
+        let p = dir.join(nama);
+        fs::write(&p, isi).unwrap();
+        p
+    }
+
+    #[test]
+    fn tanpa_hash_langsung_selesai_tanpa_verifikasi() {
+        let asal = folder_uji("v_none_asal");
+        let dst = folder_uji("v_none_dst");
+        let file = buat_file(&asal, "a.txt", b"abc");
+        let hasil = kirim_satu_uji(&file, dst, None);
+        assert_eq!(hasil.last(), Some(&TransferStatus::Selesai));
+        assert!(!hasil.contains(&TransferStatus::Memverifikasi));
+    }
+
+    #[test]
+    fn hash_cocok_lewat_verifikasi_lalu_selesai() {
+        let asal = folder_uji("v_ok_asal");
+        let dst = folder_uji("v_ok_dst");
+        let file = buat_file(&asal, "a.txt", b"abc");
+        let hash = sha256_file(&file).unwrap();
+        let hasil = kirim_satu_uji(&file, dst.clone(), Some(&hash));
+        assert!(hasil.contains(&TransferStatus::Memverifikasi));
+        assert_eq!(hasil.last(), Some(&TransferStatus::Selesai));
+        assert!(dst.join("a.txt").exists());
+    }
+
+    #[test]
+    fn hash_salah_jadi_hash_beda_dan_file_dihapus() {
+        let asal = folder_uji("v_bad_asal");
+        let dst = folder_uji("v_bad_dst");
+        let file = buat_file(&asal, "a.txt", b"abc");
+        let hasil = kirim_satu_uji(&file, dst.clone(), Some("bukan-hash-yang-benar"));
+        assert_eq!(hasil.last(), Some(&TransferStatus::HashBeda));
+        assert!(!dst.join("a.txt").exists());
     }
 }
