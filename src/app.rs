@@ -176,6 +176,7 @@ impl FileBridgeApp {
             &file,
             tujuan,
             self.settings.max_concurrency,
+            true,
             tx,
             move || ctx.request_repaint(),
         );

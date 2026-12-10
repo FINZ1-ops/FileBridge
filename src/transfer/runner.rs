@@ -26,31 +26,55 @@ pub fn kirim_ke_semua(
     file: &Path,
     tujuan: Vec<Tujuan>,
     maks_paralel: usize,
+    verifikasi: bool,
     tx: Sender<(Ipv4Addr, TransferStatus)>,
     notify: impl Fn() + Send + Sync + 'static + std::clone::Clone,
 ){
     let file = Arc::new(file.to_path_buf());
     let tujuan = Arc::new(tujuan);
     let notify = Arc::new(notify);
-    let next = Arc::new(AtomicUsize::new(0));
 
-        for t in tujuan.iter() {
+    for t in tujuan.iter() {
         let _ = tx.send((t.ip, TransferStatus::Menunggu));
     }
     notify();
 
+    thread::spawn(move || {
+        // Hash file sumber dihitung SEKALI, dipakai bersama oleh semua pekerja.
+        let hash_sumber: Option<String> = if verifikasi {
+            match sha256_file(&file) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    // sumber tidak terbaca -> semua tujuan gagal
+                    for t in tujuan.iter() {
+                        let alasan = format!("Gagal membaca file sumber: {e}");
+                        let _ = tx.send((t.ip, TransferStatus::Gagal(alasan)));
+                    }
+                    notify();
+                    return;
+                }
+            }
+        } else {
+            None                       // tanpa verifikasi: tidak ada hash (Some atau None?)
+        };
+
+        let hash_sumber = Arc::new(hash_sumber);
+        let next = Arc::new(AtomicUsize::new(0));
+
     let pekerja = maks_paralel.clamp(1, tujuan.len().max(1));
     for _ in 0..pekerja {
-        let (file, tujuan, notify, next, tx) =
-            (file.clone(), tujuan.clone(), notify.clone(), next.clone(), tx.clone());
+        let (file, tujuan, notify, next, tx, hash_sumber) =
+            (file.clone(), tujuan.clone(), notify.clone(), next.clone(), tx.clone(), hash_sumber.clone(),);
         thread::spawn(move || {
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(t) = tujuan.get(i) else { break };
-                kirim_satu(&file, t, None, &tx, &*notify);
-            }
-        });
-    }
+                kirim_satu(&file, t, hash_sumber.as_deref(), &tx, &*notify);
+
+                }
+            });
+        }
+    });
 }
 
 fn kirim_satu(
@@ -129,8 +153,17 @@ mod tests {
 
     /// Menjalankan pengiriman dan mengumpulkan semua status per perangkat.
     fn jalankan(file: &Path, tujuan: Vec<Tujuan>, paralel: usize) -> HashMap<Ipv4Addr, Vec<TransferStatus>> {
+        jalankan_dengan(file, tujuan, paralel, false)
+    }
+
+    fn jalankan_dengan(
+        file: &Path,
+        tujuan: Vec<Tujuan>,
+        paralel: usize,
+        verifikasi: bool,
+    ) -> HashMap<Ipv4Addr, Vec<TransferStatus>> {
         let (tx, rx) = mpsc::channel();
-        kirim_ke_semua(file, tujuan, paralel, tx, || {});
+        kirim_ke_semua(file, tujuan, paralel, verifikasi, tx, || {});
         let mut hasil: HashMap<Ipv4Addr, Vec<TransferStatus>> = HashMap::new();
         for (ip, status) in rx {
             hasil.entry(ip).or_default().push(status);
@@ -286,5 +319,61 @@ mod tests {
         let hasil = kirim_satu_uji(&file, dst.clone(), Some("bukan-hash-yang-benar"));
         assert_eq!(hasil.last(), Some(&TransferStatus::HashBeda));
         assert!(!dst.join("a.txt").exists());
+    }
+
+        #[test]
+    fn verifikasi_aktif_semua_tujuan_terverifikasi() {
+        let dir = folder_uji("v_semua");
+        let file = dir.join("data.bin");
+        fs::write(&file, vec![9u8; 200_000]).unwrap();
+        let tujuan: Vec<Tujuan> = (1..=3u8)
+            .map(|n| {
+                let folder = dir.join(format!("pc{n}"));
+                fs::create_dir_all(&folder).unwrap();
+                Tujuan { ip: ip(n), folder }
+            })
+            .collect();
+
+        let hasil = jalankan_dengan(&file, tujuan, 2, true);
+
+        assert_eq!(hasil.len(), 3);
+        for (_, riwayat) in &hasil {
+            assert!(riwayat.contains(&TransferStatus::Memverifikasi));
+            assert_eq!(riwayat.last(), Some(&TransferStatus::Selesai));
+        }
+    }
+
+    #[test]
+    fn verifikasi_mati_tidak_ada_tahap_verifikasi() {
+        let dir = folder_uji("v_mati");
+        let file = dir.join("data.bin");
+        fs::write(&file, b"halo").unwrap();
+        let folder = dir.join("pc1");
+        fs::create_dir_all(&folder).unwrap();
+
+        let hasil = jalankan_dengan(&file, vec![Tujuan { ip: ip(1), folder }], 1, false);
+
+        assert!(!hasil[&ip(1)].contains(&TransferStatus::Memverifikasi));
+        assert_eq!(hasil[&ip(1)].last(), Some(&TransferStatus::Selesai));
+    }
+
+    #[test]
+    fn sumber_tidak_terbaca_semua_tujuan_gagal() {
+        let dir = folder_uji("v_hilang");
+        let file = dir.join("tidak_ada.bin");
+        let tujuan: Vec<Tujuan> = (1..=2u8)
+            .map(|n| {
+                let folder = dir.join(format!("pc{n}"));
+                fs::create_dir_all(&folder).unwrap();
+                Tujuan { ip: ip(n), folder }
+            })
+            .collect();
+
+        let hasil = jalankan_dengan(&file, tujuan, 2, true);
+
+        assert_eq!(hasil.len(), 2);
+        for (_, riwayat) in &hasil {
+            assert!(matches!(riwayat.last(), Some(TransferStatus::Gagal(_))));
+        }
     }
 }
