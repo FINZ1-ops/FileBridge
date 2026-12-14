@@ -23,6 +23,8 @@ pub struct Settings {
     /// Pengenal adapter jaringan yang terakhir dipilih (kosong = pilih otomatis Ethernet).
     pub adapter: Option<String>,
     pub share_name: String,
+
+    pub verifikasi_hash: bool, 
 }
 
 impl Default for Settings {
@@ -34,6 +36,7 @@ impl Default for Settings {
             max_concurrency: 4,
             adapter: None,
             share_name: "Share".to_string(),
+            verifikasi_hash: true,
         }
     }
 }
@@ -79,5 +82,24 @@ mod tests {
         let s: Settings = toml::from_str("smb_port = 4455").unwrap();
         assert_eq!(s.smb_port, 4455);
         assert_eq!(s.scan_timeout_ms, 400);
+    }
+
+        #[test]
+    fn verifikasi_hash_bawaannya_menyala() {
+        assert!(Settings::default().verifikasi_hash);
+    }
+
+    #[test]
+    fn pengaturan_lama_tanpa_verifikasi_tetap_menyala() {
+        let s: Settings = toml::from_str("smb_port = 445").unwrap();
+        assert!(s.verifikasi_hash);
+    }
+
+    #[test]
+    fn pilihan_verifikasi_dimatikan_tersimpan() {
+        let s = Settings { verifikasi_hash: false, ..Settings::default() };
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert!(!back.verifikasi_hash);
     }
 }

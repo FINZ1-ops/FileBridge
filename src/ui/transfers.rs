@@ -19,6 +19,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut FileBridgeApp) {
         }
     });
 
+    if ui.checkbox(&mut app.settings.verifikasi_hash,"Verifikasi hahs SHA-256 setelah penyalinan").changed(){
+        let _ = app.settings.save();
+    }
+
+    ui.weak("Lebih aman, tapi file dibaca ulang sehingga transfer lebih lama.");
+
     ui.add_space(4.0);
     let sedang_kirim = app.transfer_rx.is_some();
     if ui.add_enabled(!sedang_kirim, egui::Button::new("Kirim")).clicked() {

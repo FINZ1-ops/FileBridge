@@ -176,7 +176,7 @@ impl FileBridgeApp {
             &file,
             tujuan,
             self.settings.max_concurrency,
-            true,
+            self.settings.verifikasi_hash,
             tx,
             move || ctx.request_repaint(),
         );
